@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  contract:
+    name: OpenAPI contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Lint OpenAPI
+        run: npx --yes @redocly/cli@latest lint api/openapi.yaml
+
+  migrations:
+    name: Migrations up/down/up
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sana
+          POSTGRES_PASSWORD: sana
+          POSTGRES_DB: sana
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U sana -d sana"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DB_URL: postgres://sana:sana@localhost:5432/sana?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Install goose
+        run: go install github.com/pressly/goose/v3/cmd/goose@latest
+      - name: Up
+        run: $(go env GOPATH)/bin/goose -dir db/migrations postgres "$DB_URL" up
+      - name: Down to zero
+        run: $(go env GOPATH)/bin/goose -dir db/migrations postgres "$DB_URL" reset
+      - name: Up again
+        run: $(go env GOPATH)/bin/goose -dir db/migrations postgres "$DB_URL" up

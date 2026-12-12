@@ -1,0 +1,20 @@
+# Локальная разработка. Postgres для API и тестов; сам API запускается через `make run`.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sana
+      POSTGRES_PASSWORD: sana_dev_password
+      POSTGRES_DB: sana
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sana -d sana"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

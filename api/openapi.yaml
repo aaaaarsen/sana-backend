@@ -1,0 +1,1387 @@
+openapi: 3.0.3
+info:
+  title: Sana API
+  version: 1.0.0-draft.1
+  description: |
+    Контракт REST API бэкенда Sana (черновик v1 к 14 декабря 2026). Реализация и Swift-клиент генерируются из этого файла (contract-first), поэтому правки контракта идут через pull request и согласуются с Асаном.
+
+    ## Общие правила
+
+    - Базовый путь `/v1`. Формат: JSON, кодировка UTF-8. Идентификаторы: UUID. Время: RFC 3339 в UTC (`2026-12-14T09:30:00Z`).
+    - Авторизация: `Authorization: Bearer <accessToken>` везде, кроме `/v1/auth/*` (кроме `link` и `logout`) и `/healthz`, `/readyz`.
+    - Ошибки: HTTP-статус + объект `Error`. Клиент опирается на поле `code`, а не на текст `message`.
+    - Приватность: в логи сервера не попадают тексты чатов и заметок. Эти данные не отправляются без соответствующего согласия (`/v1/me/consents`), иначе сервер отвечает `403 consent_required`.
+    - Лимиты: при превышении `429` с заголовком `Retry-After` (секунды) и кодом `rate_limited` (в минуту) или `quota_exceeded` (в день, в `details.resetAt` время сброса).
+
+    ## Токены
+
+    Access-токен живёт недолго (по умолчанию около 15 минут), refresh-токен дольше (по умолчанию около 60 дней) и **меняется при каждом использовании** (ротация). Повторное предъявление уже использованного refresh-токена считается кражей: сервер отзывает всю цепочку и отвечает `401 refresh_token_reused`, клиент должен показать экран входа. Refresh-токен хранится в Keychain.
+
+    ## Статус
+
+    Черновик. Помечено `x-draft: true` там, где детали уточняются на этапе реализации (недельный отчёт).
+servers:
+  - url: https://api-staging.sana.example
+    description: Staging (адрес известен после выбора хостинга)
+  - url: http://localhost:8080
+    description: Локальный запуск
+tags:
+  - name: auth
+    description: Вход, обновление токена, привязка к Apple ID
+  - name: me
+    description: Профиль, согласия, напоминания, удаление аккаунта
+  - name: devices
+    description: Регистрация устройства для push (APNs)
+  - name: sync
+    description: Двусторонняя синхронизация отметок и результатов тестов
+  - name: content
+    description: Практики и библиотека «Что делать, если…»
+  - name: chat
+    description: Чат AiSana (SSE) и история
+  - name: report
+    description: Недельный отчёт AiSana
+  - name: ops
+    description: Служебные проверки
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      tags: [ops]
+      operationId: healthz
+      summary: Процесс жив
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /readyz:
+    get:
+      tags: [ops]
+      operationId: readyz
+      summary: Сервис готов принимать запросы (есть соединение с БД)
+      security: []
+      responses:
+        '200':
+          description: Готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: Не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  # ---------------------------------------------------------------- auth
+  /v1/auth/anonymous:
+    post:
+      tags: [auth]
+      operationId: signInAnonymous
+      summary: Анонимный вход без регистрации (F-02)
+      description: |
+        Создаёт новый анонимный аккаунт и первую сессию. `deviceId` генерируется на устройстве один раз и хранится в Keychain. Если Keychain потерян, аккаунт потерян: восстановить анонимный аккаунт нельзя, поэтому приложение предлагает привязать его к Apple ID.
+        Запрос ограничивается по IP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnonymousSignInRequest'
+      responses:
+        '201':
+          description: Аккаунт создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /v1/auth/apple:
+    post:
+      tags: [auth]
+      operationId: signInWithApple
+      summary: Вход через Sign in with Apple (F-02)
+      description: |
+        Сервер проверяет `identityToken` по публичным ключам Apple (подпись, срок, `aud` = bundle id приложения) и сверяет `nonce`: в токене лежит SHA-256 от переданного `nonce`. Если аккаунта с таким Apple ID нет, он создаётся (`201`), иначе возвращается существующий (`200`). Имя и email, которые Apple может передать, сервер не сохраняет.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppleSignInRequest'
+      responses:
+        '200':
+          description: Вход в существующий аккаунт
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '201':
+          description: Аккаунт создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /v1/auth/apple/link:
+    post:
+      tags: [auth]
+      operationId: linkApple
+      summary: Привязать анонимный аккаунт к Apple ID (F-02)
+      description: |
+        Только для анонимного аккаунта. Данные аккаунта сохраняются. Если этот Apple ID уже привязан к другому аккаунту, ответ `409 apple_account_exists`: слияние аккаунтов в MVP не поддерживается.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppleLinkRequest'
+      responses:
+        '200':
+          description: Аккаунт привязан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshTokens
+      summary: Обновить пару токенов
+      description: |
+        Принимает refresh-токен и возвращает **новую пару**; старый refresh-токен после этого недействителен. Повторное использование старого токена: `401 refresh_token_reused`, вся цепочка отзывается.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: Новая пара токенов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Завершить текущую сессию
+      description: Отзывает refresh-токены текущей цепочки. Access-токен перестаёт обновляться, а сам истекает по сроку.
+      responses:
+        '204':
+          description: Сессия завершена
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- me
+  /v1/me:
+    get:
+      tags: [me]
+      operationId: getMe
+      summary: Профиль
+      responses:
+        '200':
+          description: Профиль
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [me]
+      operationId: updateMe
+      summary: Изменить язык и цели (F-05, F-06)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserUpdate'
+      responses:
+        '200':
+          description: Обновлённый профиль
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [me]
+      operationId: deleteMe
+      summary: Удалить аккаунт и все данные на сервере
+      description: |
+        Физически удаляет пользователя и всё, что с ним связано: сессии, согласия, отметки, результаты тестов, историю чатов, отчёты, устройства (не «мягкое» удаление). Необратимо. Запрос проверяется автоматическим тестом (критерий приёмки MVP).
+
+        Для аккаунта, созданного через Sign in with Apple, клиент перед запросом заново получает у Apple `authorizationCode` и передаёт его в заголовке `X-Apple-Authorization-Code`: сервер отзывает токены Apple, как требуют правила App Store при удалении аккаунта (актуальность требования проверить по App Review Guidelines). Для анонимного аккаунта заголовок не нужен.
+      parameters:
+        - name: X-Apple-Authorization-Code
+          in: header
+          required: false
+          description: Одноразовый код Sign in with Apple, полученный непосредственно перед удалением (нужен только для аккаунтов Apple).
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Аккаунт удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/me/consents:
+    get:
+      tags: [me]
+      operationId: getConsents
+      summary: Текущие согласия (F-03)
+      responses:
+        '200':
+          description: Согласия
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Consents'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [me]
+      operationId: updateConsents
+      summary: Установить согласия (F-03)
+      description: |
+        Заменяет набор согласий целиком и записывает изменения в журнал согласий. Отзыв `cloudSync` не удаляет уже загруженные данные: для этого есть `DELETE /v1/sync/data`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsentsUpdate'
+      responses:
+        '200':
+          description: Согласия сохранены
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Consents'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/me/reminders:
+    get:
+      tags: [me]
+      operationId: getReminders
+      summary: Настройки напоминаний (F-13)
+      responses:
+        '200':
+          description: Настройки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReminderSettings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [me]
+      operationId: updateReminders
+      summary: Задать напоминания (F-13)
+      description: Push отправляет worker по APNs. Время указывается в часовом поясе `timezone`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReminderSettings'
+      responses:
+        '200':
+          description: Сохранено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReminderSettings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- devices
+  /v1/devices/{deviceId}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    put:
+      tags: [devices]
+      operationId: registerDevice
+      summary: Зарегистрировать или обновить APNs-токен устройства
+      description: >-
+        Вызывается при каждом запуске, если токен изменился. Токен принадлежит одному пользователю: при входе в другой аккаунт на этом устройстве старая привязка снимается.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceRegistration'
+      responses:
+        '204':
+          description: Сохранено
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [devices]
+      operationId: unregisterDevice
+      summary: Снять устройство с push
+      responses:
+        '204':
+          description: Удалено
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- sync
+  /v1/sync:
+    post:
+      tags: [sync]
+      operationId: pushChanges
+      summary: Отправить изменения на сервер (push)
+      description: |
+        Клиент отправляет созданные и изменённые записи (`upserts`) и удаления (`deletions`) для `moodEntries` и `assessmentResults`. Требует согласия `cloudSync`.
+
+        **Правила разрешения конфликтов (last-write-wins).** Для каждой записи сервер сравнивает `updatedAt` клиента с `updatedAt` серверной версии:
+        - клиентская новее: запись принимается;
+        - серверная новее: побеждает сервер, его версия возвращается в `serverWins`, клиент применяет её у себя;
+        - значения равны и содержимое совпадает: запись уже применена (повтор запроса), конфликта нет;
+        - значения равны, содержимое различается: побеждает сервер.
+
+        **Идемпотентность.** Один и тот же запрос можно повторять после обрыва связи: результат тот же. Не более 500 записей каждого вида в одном запросе, иначе `400`.
+
+        **Часы клиента.** Если `updatedAt` записи опережает время сервера более чем на 5 минут, запись отклоняется с `400 invalid_request`; клиент должен исправить время.
+
+        **Удаление.** Удалённая запись передаётся как tombstone (`id`, `updatedAt`, `deletedAt`). Сервер стирает заметку и теги записи сразу, tombstone хранится 90 дней, чтобы дойти до остальных устройств.
+
+        Ответ **намеренно не содержит курсора**: после push клиент всегда выполняет `GET /v1/sync` со своим сохранённым курсором, иначе можно пропустить изменения других устройств.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPushRequest'
+            examples:
+              moodAndDeletion:
+                summary: Одна новая отметка и одно удаление
+                value:
+                  deviceId: 7b1c3a52-3f0e-4a56-9d4a-6f6a2b5b1a10
+                  changes:
+                    moodEntries:
+                      upserts:
+                        - id: 0d6f0f5e-7f4a-4c0b-8f0c-2f3a1d9e0a01
+                          mood: 4
+                          tags: [study, sleep]
+                          note: Сдал квиз, но мало спал
+                          source: phone
+                          createdAt: '2026-12-14T09:30:00Z'
+                          updatedAt: '2026-12-14T09:30:00Z'
+                      deletions:
+                        - id: 3a7a5a0c-1d1e-4d5a-b3b9-0e7d2c4f8b02
+                          updatedAt: '2026-12-14T10:00:00Z'
+                          deletedAt: '2026-12-14T10:00:00Z'
+      responses:
+        '200':
+          description: Результат применения изменений
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPushResponse'
+              examples:
+                noConflicts:
+                  value:
+                    serverWins: {}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ConsentRequired'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+    get:
+      tags: [sync]
+      operationId: pullChanges
+      summary: Получить изменения с сервера (pull)
+      description: |
+        Возвращает записи (и tombstone), изменённые после `cursor`, по возрастанию. Без `cursor` отдаёт все данные (первая синхронизация нового устройства). Пока `hasMore = true`, клиент повторяет запрос с `nextCursor`; когда `hasMore = false`, `nextCursor` сохраняется для следующей синхронизации. Курсор непрозрачный: клиент не разбирает его и не создаёт сам. Требует согласия `cloudSync`.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Курсор из предыдущего ответа
+          schema:
+            type: string
+            maxLength: 128
+        - name: limit
+          in: query
+          required: false
+          description: Максимум записей (всех видов вместе)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 200
+      responses:
+        '200':
+          description: Изменения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPullResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ConsentRequired'
+  /v1/sync/data:
+    delete:
+      tags: [sync]
+      operationId: deleteSyncedData
+      summary: Удалить с сервера все синхронизированные данные
+      description: |
+        Удаляет отметки, результаты тестов и недельные отчёты пользователя и сбрасывает курсор. Аккаунт остаётся. Нужен, когда пользователь отзывает согласие `cloudSync` и хочет убрать уже загруженное. После этого устройство должно начать синхронизацию заново (без курсора).
+        Эндпоинт предложен при проектировании схемы и в ТЗ пока не описан: утвердить с командой.
+      responses:
+        '204':
+          description: Удалено
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- content
+  /v1/content/practices:
+    get:
+      tags: [content]
+      operationId: listPractices
+      summary: Практики саморегуляции
+      description: >-
+        Поддерживает `ETag` / `If-None-Match`: если контент не изменился, ответ `304` без тела. Тексты возвращаются на языке `lang` (если перевода нет, на русском).
+      parameters:
+        - $ref: '#/components/parameters/Lang'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Список практик
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PracticeList'
+        '304':
+          description: Контент не изменился
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/content/situations:
+    get:
+      tags: [content]
+      operationId: listSituations
+      summary: Библиотека «Что делать, если…»
+      description: Поддерживает `ETag` / `If-None-Match`. Контент кэшируется на устройстве и работает без интернета.
+      parameters:
+        - $ref: '#/components/parameters/Lang'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Список ситуаций
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SituationList'
+        '304':
+          description: Контент не изменился
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- chat
+  /v1/chat/messages:
+    post:
+      tags: [chat]
+      operationId: sendChatMessage
+      summary: Отправить сообщение AiSana (SSE-стрим ответа)
+      description: |
+        Ответ приходит потоком `text/event-stream`. Требует согласия `aiTextTransfer`.
+
+        **Что происходит на сервере.** Проверка токена и лимитов, правила и классификатор риска, обезличивание текста, вызов LLM, проверка ответа. При кризисном флаге LLM **не вызывается** (F-23).
+
+        **События потока** (поле `event:`, в `data:` JSON; схемы событий в `components/schemas`, префикс `ChatStream`):
+        - `meta`: первое событие; `sessionId`, `userMessageId`, `riskLevel`, `contextUsed`.
+        - `token`: фрагмент ответа (`delta`); клиент дописывает его к сообщению.
+        - `crisis`: вместо токенов, если обнаружен кризис; содержит поддерживающий текст на языке пользователя. Номера горячих линий **встроены в приложение** (раздел 6.1 ТЗ), сервер их не присылает. После `crisis` приходит `done`, обычный диалог прекращается.
+        - `replace`: проверка готового ответа не прошла, клиент заменяет уже показанный текст на `text` (безопасный ответ). Нужен, потому что токены уходят клиенту раньше, чем проверен весь ответ.
+        - `done`: поток завершён; `assistantMessageId`.
+        - `error`: ошибка во время стрима (`code`, `message`); после него поток закрывается.
+
+        Ошибки до начала стрима (нет согласия, лимит, неверный запрос) приходят обычным JSON с кодом статуса.
+
+        **Контекст.** Если передан `context`, но согласия `healthSummaryForAi` нет, сервер его игнорирует и сообщает об этом в `meta.contextUsed = false`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+            examples:
+              withContext:
+                value:
+                  text: Сегодня очень тревожно перед экзаменом
+                  context:
+                    stressLevel: high
+                    sleepHours: 5
+                    moodAverage7d: 2.8
+      responses:
+        '200':
+          description: Поток событий
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                event: meta
+                data: {"sessionId":"8f14e45f-ceea-467a-9575-6a1f5d3b7c01","userMessageId":"c4ca4238-a0b9-4382-8dcc-509a6f75849b","riskLevel":"none","contextUsed":true}
+
+                event: token
+                data: {"delta":"Понимаю, "}
+
+                event: token
+                data: {"delta":"перед экзаменом это нормально."}
+
+                event: done
+                data: {"assistantMessageId":"eccbc87e-4b5c-42d2-a8b0-6b7e0a3d5f02"}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ConsentRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /v1/chat/sessions:
+    get:
+      tags: [chat]
+      operationId: listChatSessions
+      summary: Список диалогов
+      parameters:
+        - $ref: '#/components/parameters/PageCursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Диалоги, новые первыми
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSessionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [chat]
+      operationId: deleteAllChatSessions
+      summary: Удалить всю историю чатов (F-25)
+      description: Физическое удаление на сервере, без возможности восстановления.
+      responses:
+        '204':
+          description: История удалена
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/chat/sessions/{sessionId}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    delete:
+      tags: [chat]
+      operationId: deleteChatSession
+      summary: Удалить один диалог (F-25)
+      description: Физическое удаление на сервере, без возможности восстановления.
+      responses:
+        '204':
+          description: Диалог удалён
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/chat/sessions/{sessionId}/messages:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      tags: [chat]
+      operationId: listChatMessages
+      summary: Сообщения диалога
+      parameters:
+        - $ref: '#/components/parameters/PageCursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Сообщения по возрастанию времени
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatMessageList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ---------------------------------------------------------------- report
+  /v1/report/weekly:
+    get:
+      tags: [report]
+      operationId: getWeeklyReport
+      summary: Недельный отчёт AiSana
+      x-draft: true
+      description: |
+        Отчёт формирует worker по синхронизированным данным, которые пользователь разрешил использовать (требуются согласия `cloudSync` и `aiTextTransfer`), и присылает push. Без параметра возвращается последний отчёт.
+      parameters:
+        - name: week
+          in: query
+          required: false
+          description: Понедельник нужной недели (YYYY-MM-DD)
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Отчёт
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeeklyReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ConsentRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Lang:
+      name: lang
+      in: query
+      required: false
+      description: Язык текстов; по умолчанию язык профиля
+      schema:
+        $ref: '#/components/schemas/Language'
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: ETag из предыдущего ответа
+      schema:
+        type: string
+    PageCursor:
+      name: cursor
+      in: query
+      required: false
+      description: Непрозрачный курсор из предыдущего ответа
+      schema:
+        type: string
+        maxLength: 128
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 30
+
+  headers:
+    ETag:
+      description: Версия контента; передаётся в `If-None-Match`
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Неверный запрос
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: invalid_request
+            message: mood must be between 1 and 5
+    Unauthorized:
+      description: Нет или недействителен токен. Коды `unauthorized`, `token_expired` (обновить токен и повторить), `refresh_token_reused` (показать экран входа)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: token_expired
+            message: access token expired
+    ConsentRequired:
+      description: Нет нужного согласия
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: consent_required
+            message: cloud sync consent is required
+            details:
+              consent: cloudSync
+    NotFound:
+      description: Не найдено
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Конфликт состояния
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: apple_account_exists
+            message: this Apple ID is already linked to another account
+    TooManyRequests:
+      description: Превышен лимит
+      headers:
+        Retry-After:
+          description: Через сколько секунд повторить
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: quota_exceeded
+            message: daily message limit reached
+            details:
+              resetAt: '2026-12-15T00:00:00+05:00'
+
+  schemas:
+    # ------------------------------------------------------------ common
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Машиночитаемый код: `invalid_request`, `unauthorized`, `token_expired`, `refresh_token_reused`, `consent_required`, `not_found`, `apple_account_exists`, `rate_limited`, `quota_exceeded`, `internal`. Список может расширяться, неизвестный код клиент трактует по HTTP-статусу.
+          example: invalid_request
+        message:
+          type: string
+          description: Описание для разработчика; не показывается пользователю
+        requestId:
+          type: string
+          description: Идентификатор запроса для поиска в логах
+        details:
+          type: object
+          additionalProperties: true
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+    Language:
+      type: string
+      enum: [ru, kk, en]
+    Goal:
+      type: string
+      description: Цель из F-05 (сон, тревога, концентрация, эмоции)
+      enum: [sleep, anxiety, focus, emotions]
+    MoodTag:
+      type: string
+      enum: [study, work, relationships, sleep, health]
+
+    # ------------------------------------------------------------ auth
+    AnonymousSignInRequest:
+      type: object
+      required: [deviceId]
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+    AppleSignInRequest:
+      type: object
+      required: [identityToken, nonce, deviceId]
+      properties:
+        identityToken:
+          type: string
+          description: JWT от Apple (`ASAuthorizationAppleIDCredential.identityToken`)
+        nonce:
+          type: string
+          description: Исходный nonce; Apple кладёт в токен его SHA-256
+          minLength: 16
+          maxLength: 128
+        deviceId:
+          type: string
+          format: uuid
+    AppleLinkRequest:
+      type: object
+      required: [identityToken, nonce]
+      properties:
+        identityToken:
+          type: string
+        nonce:
+          type: string
+          minLength: 16
+          maxLength: 128
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+    TokenPair:
+      type: object
+      required: [accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt]
+      properties:
+        accessToken:
+          type: string
+        accessTokenExpiresAt:
+          type: string
+          format: date-time
+        refreshToken:
+          type: string
+        refreshTokenExpiresAt:
+          type: string
+          format: date-time
+    AuthResponse:
+      type: object
+      required: [user, tokens]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        tokens:
+          $ref: '#/components/schemas/TokenPair'
+
+    # ------------------------------------------------------------ me
+    User:
+      type: object
+      required: [id, authType, language, goals, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        authType:
+          type: string
+          enum: [apple, anonymous]
+        language:
+          $ref: '#/components/schemas/Language'
+        goals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Goal'
+          uniqueItems: true
+        createdAt:
+          type: string
+          format: date-time
+    UserUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        language:
+          $ref: '#/components/schemas/Language'
+        goals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Goal'
+          uniqueItems: true
+    Consents:
+      type: object
+      required: [policyVersion, dataProcessing, aiTextTransfer, cloudSync, healthSummaryForAi, updatedAt]
+      properties:
+        policyVersion:
+          type: string
+          description: Версия политики конфиденциальности, на которую дано согласие
+          example: '2026-12-01'
+        dataProcessing:
+          type: boolean
+          description: Обработка персональных данных
+        aiTextTransfer:
+          type: boolean
+          description: Передача обезличенного текста ИИ-сервису (отдельное согласие, F-03)
+        cloudSync:
+          type: boolean
+          description: Синхронизация отметок и результатов тестов с сервером
+        healthSummaryForAi:
+          type: boolean
+          description: Сводка данных здоровья (сон, индекс) как контекст для AiSana
+        updatedAt:
+          type: string
+          format: date-time
+          readOnly: true
+    ConsentsUpdate:
+      type: object
+      required: [policyVersion, dataProcessing, aiTextTransfer, cloudSync, healthSummaryForAi]
+      properties:
+        policyVersion:
+          type: string
+        dataProcessing:
+          type: boolean
+        aiTextTransfer:
+          type: boolean
+        cloudSync:
+          type: boolean
+        healthSummaryForAi:
+          type: boolean
+    ReminderSettings:
+      type: object
+      required: [enabled, times, timezone]
+      properties:
+        enabled:
+          type: boolean
+        times:
+          type: array
+          description: От 1 до 3 времён в формате HH:MM
+          minItems: 1
+          maxItems: 3
+          items:
+            type: string
+            pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+          example: ['09:00', '14:00', '20:30']
+        timezone:
+          type: string
+          description: Название часового пояса IANA
+          example: Asia/Almaty
+    DeviceRegistration:
+      type: object
+      required: [apnsToken, environment]
+      properties:
+        apnsToken:
+          type: string
+          maxLength: 256
+        environment:
+          type: string
+          enum: [sandbox, production]
+        appVersion:
+          type: string
+          maxLength: 32
+
+    # ------------------------------------------------------------ sync
+    MoodSource:
+      type: string
+      enum: [phone, watch]
+    MoodEntry:
+      type: object
+      required: [id, mood, tags, source, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Создаётся на устройстве (лучше UUIDv7)
+        mood:
+          type: integer
+          minimum: 1
+          maximum: 5
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/MoodTag'
+          uniqueItems: true
+          maxItems: 5
+        note:
+          type: string
+          nullable: true
+          maxLength: 2000
+          description: Заметка (F-12). Чувствительные данные, не логируется
+        source:
+          $ref: '#/components/schemas/MoodSource'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AssessmentType:
+      type: string
+      enum: [PSS10, GAD7, WHO5]
+    AssessmentResult:
+      type: object
+      required: [id, type, answers, score, level, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          $ref: '#/components/schemas/AssessmentType'
+        answers:
+          type: array
+          description: Ответы по пунктам шкалы. Длина зависит от типа (PSS10 — 10, GAD7 — 7, WHO5 — 5), значения от 0 до 5
+          minItems: 5
+          maxItems: 10
+          items:
+            type: integer
+            minimum: 0
+            maximum: 5
+        score:
+          type: integer
+          minimum: 0
+        level:
+          type: string
+          maxLength: 32
+          description: Интерпретация результата, считается приложением по правилам шкалы
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    Tombstone:
+      type: object
+      required: [id, updatedAt, deletedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        updatedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: string
+          format: date-time
+    MoodEntryChanges:
+      type: object
+      properties:
+        upserts:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/MoodEntry'
+        deletions:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/Tombstone'
+    AssessmentResultChanges:
+      type: object
+      properties:
+        upserts:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/AssessmentResult'
+        deletions:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/Tombstone'
+    SyncChanges:
+      type: object
+      properties:
+        moodEntries:
+          $ref: '#/components/schemas/MoodEntryChanges'
+        assessmentResults:
+          $ref: '#/components/schemas/AssessmentResultChanges'
+    SyncPushRequest:
+      type: object
+      required: [deviceId, changes]
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+        changes:
+          $ref: '#/components/schemas/SyncChanges'
+    SyncPushResponse:
+      type: object
+      required: [serverWins]
+      properties:
+        serverWins:
+          $ref: '#/components/schemas/SyncChanges'
+    SyncPullResponse:
+      type: object
+      required: [changes, nextCursor, hasMore]
+      properties:
+        changes:
+          $ref: '#/components/schemas/SyncChanges'
+        nextCursor:
+          type: string
+        hasMore:
+          type: boolean
+
+    # ------------------------------------------------------------ content
+    Practice:
+      type: object
+      required: [id, type, title, durationSec]
+      properties:
+        id:
+          type: string
+          example: box-breathing
+        type:
+          type: string
+          enum: [breathing, meditation, grounding]
+        title:
+          type: string
+        durationSec:
+          type: integer
+          minimum: 1
+        contentUrl:
+          type: string
+          nullable: true
+    PracticeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Practice'
+    Situation:
+      type: object
+      required: [id, category, title, steps, offline]
+      properties:
+        id:
+          type: string
+        category:
+          type: string
+        title:
+          type: string
+        steps:
+          type: array
+          items:
+            type: string
+        offline:
+          type: boolean
+          description: Доступна без интернета (клиент сохраняет в кэш)
+    SituationList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Situation'
+
+    # ------------------------------------------------------------ chat
+    StressLevel:
+      type: string
+      enum: [low, moderate, high]
+    ContextSummary:
+      type: object
+      description: |
+        Сводка вместо сырых данных (раздел 4 ТЗ). Собирается на устройстве, сырые показатели HealthKit на сервер не отправляются. Все поля необязательны.
+      properties:
+        stressLevel:
+          $ref: '#/components/schemas/StressLevel'
+        sleepHours:
+          type: number
+          minimum: 0
+          maximum: 24
+        moodAverage7d:
+          type: number
+          minimum: 1
+          maximum: 5
+        latestMood:
+          type: integer
+          minimum: 1
+          maximum: 5
+        recentTags:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/MoodTag'
+    ChatRequest:
+      type: object
+      required: [text]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Диалог, к которому относится сообщение; если не указан, создаётся новый
+        text:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        context:
+          $ref: '#/components/schemas/ContextSummary'
+    ChatStreamMeta:
+      type: object
+      description: 'SSE-событие `meta`'
+      required: [sessionId, userMessageId, riskLevel, contextUsed]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        userMessageId:
+          type: string
+          format: uuid
+        riskLevel:
+          type: string
+          enum: [none, crisis]
+        contextUsed:
+          type: boolean
+    ChatStreamToken:
+      type: object
+      description: 'SSE-событие `token`'
+      required: [delta]
+      properties:
+        delta:
+          type: string
+    ChatStreamCrisis:
+      type: object
+      description: 'SSE-событие `crisis`. Горячие линии клиент показывает из встроенного списка'
+      required: [text]
+      properties:
+        text:
+          type: string
+    ChatStreamReplace:
+      type: object
+      description: 'SSE-событие `replace`: заменить показанный текст ответа'
+      required: [text]
+      properties:
+        text:
+          type: string
+    ChatStreamDone:
+      type: object
+      description: 'SSE-событие `done`'
+      required: [assistantMessageId]
+      properties:
+        assistantMessageId:
+          type: string
+          format: uuid
+    ChatStreamError:
+      type: object
+      description: 'SSE-событие `error`'
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    ChatSession:
+      type: object
+      required: [id, createdAt, lastMessageAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        lastMessageAt:
+          type: string
+          format: date-time
+    ChatSessionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatSession'
+        nextCursor:
+          type: string
+          nullable: true
+    ChatMessage:
+      type: object
+      required: [id, role, text, riskFlag, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [user, aisana]
+        text:
+          type: string
+        riskFlag:
+          type: string
+          enum: [none, crisis]
+        createdAt:
+          type: string
+          format: date-time
+    ChatMessageList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+        nextCursor:
+          type: string
+          nullable: true
+
+    # ------------------------------------------------------------ report
+    WeeklyReport:
+      type: object
+      required: [id, weekStart, summary, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        weekStart:
+          type: string
+          format: date
+          description: Понедельник недели
+        summary:
+          type: string
+          description: Текст отчёта от AiSana
+        stats:
+          type: object
+          description: Сводные цифры недели (состав уточняется на фазе 3)
+          additionalProperties: true
+        createdAt:
+          type: string
+          format: date-time

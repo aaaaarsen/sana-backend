@@ -1,0 +1,10 @@
+# Конфигурация oapi-codegen v2 (серверный код из контракта).
+# Ключи не проверены на реальном запуске: сверить с актуальной версией при первой генерации.
+package: api
+output: internal/api/api.gen.go
+generate:
+  models: true
+  std-http-server: true
+  strict-server: true
+output-options:
+  skip-prune: true
